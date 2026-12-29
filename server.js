@@ -84,19 +84,15 @@ function safeRules(raw) {
 function publicRoom(room) {
   const host = room.players[0] || null;
   const guest = room.players[1] || null;
-  const guestName = guest
-    ? guest.name
-    : room.mode === 'bot'
-      ? 'Bot do Boteco'
-      : 'Aguardando...';
-  const playerCount = room.mode === 'bot' ? 1 : (host ? 1 : 0) + (guest ? 1 : 0);
+  const guestName = guest ? guest.name : 'Aguardando...';
+  const playerCount = (host ? 1 : 0) + (guest ? 1 : 0);
   return {
     code: room.code,
     name: room.name,
     host: host ? host.name : 'Host',
     guest: guestName,
     private: Boolean(room.passwordHash),
-    mode: room.mode,
+    mode: 'pvp',
     players: playerCount,
     max_players: 2,
     in_match: Boolean(room.inMatch),
@@ -113,6 +109,7 @@ function publicRoom(room) {
 function getRoomList() {
   const list = [];
   for (const room of rooms.values()) {
+    if (room.mode !== 'pvp') continue;
     list.push(publicRoom(room));
   }
   list.sort((a, b) => Number(a.players >= 2) - Number(b.players >= 2));
@@ -405,7 +402,7 @@ function handleMessage(client, msg) {
       return;
     }
     leaveCurrentRoom(client, true);
-    const mode = msg.mode === 'bot' ? 'bot' : 'pvp';
+    const mode = 'pvp';
     const isPrivate = Boolean(msg.private);
     const rawPw = sanitizeText(msg.password, 40, '');
     if (isPrivate && !rawPw) {
@@ -508,7 +505,7 @@ function handleMessage(client, msg) {
     if (['classico', 'ouro', 'brasil'].includes(msg.cue)) room.cue = msg.cue;
     if (Number.isFinite(Number(msg.bet))) room.bet = Math.max(0, Math.min(500, Math.round(Number(msg.bet))));
     if (typeof msg.fast_mode === 'boolean') room.fastMode = msg.fast_mode;
-    if (msg.mode === 'bot' || msg.mode === 'pvp') room.mode = msg.mode;
+    room.mode = 'pvp';
     broadcastRoom(room, { type: 'room_updated', room: publicRoom(room) });
     broadcastRoomList();
     return;
