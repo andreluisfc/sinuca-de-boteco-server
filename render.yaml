@@ -1,0 +1,12 @@
+services:
+  - type: web
+    name: sinuca-de-boteco
+    runtime: node
+    plan: free
+    region: oregon
+    buildCommand: npm install
+    startCommand: npm start
+    healthCheckPath: /healthz
+    envVars:
+      - key: NODE_ENV
+        value: production

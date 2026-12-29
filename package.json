@@ -1,0 +1,16 @@
+{
+  "name": "sinuca-de-boteco-server",
+  "version": "1.0.0",
+  "description": "Servidor multiplayer WebSocket e hospedagem web para Sinuca de Boteco",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js",
+    "test": "node test_server.js"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "dependencies": {
+    "ws": "^8.18.0"
+  }
+}
