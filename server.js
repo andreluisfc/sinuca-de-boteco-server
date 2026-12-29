@@ -292,9 +292,12 @@ const server = http.createServer((req, res) => {
     }
     if (fs.existsSync(fullPath) && fs.statSync(fullPath).isFile()) {
       const ext = path.extname(fullPath).toLowerCase();
+      const cacheHeader = (ext === '.html' || ext === '.pck')
+        ? 'no-cache, must-revalidate'
+        : 'public, max-age=3600';
       res.writeHead(200, {
         'Content-Type': MIME_TYPES[ext] || 'application/octet-stream',
-        'Cache-Control': ext === '.html' ? 'no-cache' : 'public, max-age=3600',
+        'Cache-Control': cacheHeader,
       });
       fs.createReadStream(fullPath).pipe(res);
       return;
