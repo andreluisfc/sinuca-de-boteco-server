@@ -248,8 +248,8 @@ function renderStatusHtml() {
 </head>
 <body>
   <main class="card">
-    <h1>Sinuca de Boteco Online</h1>
-    <p>Servidor de salas ao vivo funcionando direitinho! Quando os arquivos Web do Godot estiverem na pasta <code>public/</code>, o jogo abre direto aqui.</p>
+    <h1>Sinuca de Boteco · API Online</h1>
+    <p>Este endereço serve apenas a API e o WebSocket de salas multiplayer. Para jogar, acesse <a href="https://andrelfc.itch.io/sinuca-de-boteco" style="color:#f5c556">andrelfc.itch.io/sinuca-de-boteco</a>.</p>
     <div class="stats">
       <div class="pill"><strong>${roomCount}</strong><span>Salas abertas</span></div>
       <div class="pill"><strong>${playerCount}</strong><span>Conectados</span></div>
