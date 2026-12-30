@@ -132,16 +132,32 @@ async function run() {
     const rAim = await waitForMsg(b.queue, (m) => m.type === 'remote_aim', 'remote_aim');
     assert.deepStrictEqual(rAim.dir, [0.8, 0.6]);
 
-    a.ws.send(JSON.stringify({ type: 'shot', dir: [1, 0], power: 0.72, spin: [0.2, -0.3], elev: 12 }));
+    a.ws.send(JSON.stringify({
+      type: 'shot', dir: [1, 0], power: 0.72, spin: [0.2, -0.3], elev: 12,
+      shot_seed: 99123, shot_seq: 1,
+      pre_balls: [{ id: 0, x: -0.66, y: 0.0, pocketed: false }, { id: 1, x: 0.61, y: 0.0, pocketed: false }],
+    }));
     const rShot = await waitForMsg(b.queue, (m) => m.type === 'remote_shot', 'remote_shot');
     assert.strictEqual(rShot.power, 0.72);
+    assert.strictEqual(rShot.shot_seed, 99123, 'shot_seed must relay unchanged');
+    assert.strictEqual(rShot.shot_seq, 1, 'shot_seq must relay unchanged');
+    assert.strictEqual(rShot.pre_balls.length, 2, 'pre_balls must relay');
 
+    // Host -> Guest skill_use must NEVER leak skill_id!
     a.ws.send(JSON.stringify({ type: 'skill_use', slot: 0, skill_id: 'vesgueira' }));
     const rSkill = await waitForMsg(b.queue, (m) => m.type === 'remote_skill', 'remote_skill');
-    assert.strictEqual('skill_id' in rSkill, false, 'rival must NOT receive skill name!');
+    assert.strictEqual('skill_id' in rSkill, false, 'guest must NOT receive host skill name!');
+
+    // Guest -> Host skill_use sends exact skill_id & beer_pos so Host simulation stays authoritative!
+    await new Promise((r) => setTimeout(r, 250));
+    b.ws.send(JSON.stringify({ type: 'skill_use', slot: 0, skill_id: 'cerveja', beer_pos: [0.12, -0.08] }));
+    const rGuestSkill = await waitForMsg(a.queue, (m) => m.type === 'remote_skill' && m.seat === 1, 'remote_skill guest->host');
+    assert.strictEqual(rGuestSkill.skill_id, 'cerveja', 'authoritative host must receive guest exact skill_id');
+    assert.deepStrictEqual(rGuestSkill.beer_pos, [0.12, -0.08], 'beer_pos must relay to host');
 
     a.ws.send(JSON.stringify({ type: 'slap', jolt_ang: 0.12, seed: 42 }));
-    await waitForMsg(b.queue, (m) => m.type === 'remote_slap', 'remote_slap');
+    const rSlap = await waitForMsg(b.queue, (m) => m.type === 'remote_slap', 'remote_slap');
+    assert.strictEqual(rSlap.seed, 42, 'slap seed must relay unchanged');
 
     b.ws.send(JSON.stringify({ type: 'taunt', id: 'boo' }));
     const rTaunt = await waitForMsg(a.queue, (m) => m.type === 'remote_taunt', 'remote_taunt');
@@ -151,18 +167,39 @@ async function run() {
     const rChat = await waitForMsg(a.queue, (m) => m.type === 'chat' && !m.is_system, 'chat');
     assert.strictEqual(rChat.text, 'Boa tacada!');
 
-    // 8. State sync masks opponent skill names!
+    // 8a. While it's Host's turn (0), Guest's queued curses MUST stay hidden!
     a.ws.send(JSON.stringify({
       type: 'state_sync',
       state: {
-        current_player: 1,
+        shot_seq: 1,
+        current_player: 0,
         player_skills: [['cerveja', 'apagao'], ['soluco']],
+        active_curses: [[], ['vesgueira']],
+        beer_active: true,
       },
     }));
-    const rState = await waitForMsg(b.queue, (m) => m.type === 'remote_state', 'remote_state');
-    assert.deepStrictEqual(rState.state.player_skills[0], ['__secret__', '__secret__']);
-    assert.deepStrictEqual(rState.state.player_skills[1], ['soluco']);
-    console.log('[OK] Mira, tacada, tapa, vaia, chat, skill secreta e snapshot testados!');
+    const rStateHidden = await waitForMsg(b.queue, (m) => m.type === 'remote_state' && m.state.shot_seq === 1, 'remote_state hidden');
+    assert.deepStrictEqual(rStateHidden.state.player_skills[0], ['__secret__', '__secret__']);
+    assert.deepStrictEqual(rStateHidden.state.player_skills[1], ['soluco']);
+    assert.deepStrictEqual(rStateHidden.state.active_curses[1], [], 'queued curses must be hidden until victim turn');
+    assert.strictEqual(rStateHidden.state.beer_active, false, 'queued beer must stay hidden until victim turn');
+
+    // 8b. Once it becomes Guest's turn (1), Guest's real curse names MUST be revealed!
+    a.ws.send(JSON.stringify({
+      type: 'state_sync',
+      state: {
+        shot_seq: 2,
+        current_player: 1,
+        player_skills: [['apagao'], ['soluco']],
+        active_curses: [['parkinson'], ['vesgueira']],
+        beer_active: false,
+      },
+    }));
+    const rStateRevealed = await waitForMsg(b.queue, (m) => m.type === 'remote_state' && m.state.shot_seq === 2, 'remote_state revealed');
+    assert.deepStrictEqual(rStateRevealed.state.player_skills[0], ['__secret__']);
+    assert.deepStrictEqual(rStateRevealed.state.active_curses[1], ['vesgueira'], 'guest must see real curse on own turn');
+    assert.deepStrictEqual(rStateRevealed.state.active_curses[0], [], 'guest must not peek at host queued curse');
+    console.log('[OK] Mira, tacada determinística, tapa, vaia, chat, privacidade/revelação de skills e snapshot testados!');
 
     console.log('ALL_ONLINE_TESTS_PASSED');
   } finally {

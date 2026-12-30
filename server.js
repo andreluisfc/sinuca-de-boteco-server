@@ -12,6 +12,10 @@ const MAX_ROOMS = 100;
 const MAX_PAYLOAD = 64 * 1024;
 const HEARTBEAT_MS = 25000;
 const ALLOWED_TAUNTS = new Set(['laugh', 'horn', 'ihhh', 'clap', 'chicken', 'boo']);
+const ALLOWED_SKILLS = new Set([
+  'astigmatismo', 'vesgueira', 'parkinson', 'miopia', 'cachaca',
+  'daltonismo', 'ventilador', 'apagao', 'borracha', 'soluco', 'cerveja',
+]);
 const CODE_LETTERS = 'ABCDEFGHJKLMNPQRSTUVWXYZ';
 
 const MIME_TYPES = {
@@ -209,12 +213,42 @@ function leaveCurrentRoom(client, silent = false) {
 
 function maskStateForSeat(rawState, targetSeat) {
   const clone = JSON.parse(JSON.stringify(rawState));
+  const opp = 1 - targetSeat;
   if (Array.isArray(clone.player_skills) && clone.player_skills.length === 2) {
-    const opp = 1 - targetSeat;
-    // Keep opponent's skill count hidden-by-name (only placeholders) so rival never sees names!
+    // Keep opponent's held skills completely hidden (count placeholders only)
     clone.player_skills[opp] = clone.player_skills[opp].map(() => '__secret__');
   }
+  if (Array.isArray(clone.active_curses) && clone.active_curses.length === 2) {
+    const cur = Number(clone.current_player);
+    // Hide queued curses on a player's next turn until that player's turn actually starts!
+    if (cur !== targetSeat) {
+      clone.active_curses[targetSeat] = [];
+      const curHasBeer = Array.isArray(rawState.active_curses[cur]) && rawState.active_curses[cur].includes('cerveja');
+      if (!curHasBeer) {
+        clone.beer_active = false;
+      }
+    }
+    // Keep opponent's hidden queued curses private too when it's targetSeat's turn
+    if (cur !== opp) {
+      clone.active_curses[opp] = [];
+    }
+  }
   return clone;
+}
+
+function sanitizeBallSnapshot(raw) {
+  if (!Array.isArray(raw) || raw.length === 0 || raw.length > 20) return null;
+  const out = [];
+  for (const b of raw) {
+    if (!b || typeof b !== 'object') return null;
+    const id = Number(b.id);
+    const x = Number(b.x);
+    const y = Number(b.y);
+    if (!Number.isInteger(id) || id < 0 || id > 15) return null;
+    if (!Number.isFinite(x) || !Number.isFinite(y)) return null;
+    out.push({ id, x, y, pocketed: Boolean(b.pocketed) });
+  }
+  return out;
 }
 
 function rateLimitOk(client, bucket, minGapMs) {
@@ -573,15 +607,22 @@ function handleMessage(client, msg) {
     const spin = Array.isArray(msg.spin) && msg.spin.length === 2 ? [Number(msg.spin[0]), Number(msg.spin[1])] : [0, 0];
     const power = Number(msg.power);
     const elev = Number(msg.elev || 0);
-    if (!dir || !Number.isFinite(power)) return;
-    broadcastRoom(room, {
+    if (!dir || !Number.isFinite(dir[0]) || !Number.isFinite(dir[1]) || !Number.isFinite(power)) return;
+    const shotSeed = Number.isFinite(Number(msg.shot_seed)) ? Math.floor(Number(msg.shot_seed)) : crypto.randomInt(1, 2147483000);
+    const shotSeq = Number.isFinite(Number(msg.shot_seq)) ? Math.max(0, Math.floor(Number(msg.shot_seq))) : 0;
+    const preBalls = sanitizeBallSnapshot(msg.pre_balls);
+    const payload = {
       type: 'remote_shot',
       dir,
       power: Math.max(0.05, Math.min(1, power)),
       spin: [Math.max(-1, Math.min(1, spin[0] || 0)), Math.max(-1, Math.min(1, spin[1] || 0))],
       elev: Math.max(0, Math.min(45, Number.isFinite(elev) ? elev : 0)),
+      shot_seed: shotSeed,
+      shot_seq: shotSeq,
       seat,
-    }, client.id);
+    };
+    if (preBalls) payload.pre_balls = preBalls;
+    broadcastRoom(room, payload, client.id);
     return;
   }
 
@@ -596,8 +637,20 @@ function handleMessage(client, msg) {
   if (t === 'skill_use') {
     if (!rateLimitOk(client, 'skill', 200)) return;
     const slot = Math.max(0, Math.min(1, Number(msg.slot || 0)));
-    // Rival receives only that a skill was armed, NOT its name!
-    broadcastRoom(room, { type: 'remote_skill', slot, seat }, client.id);
+    const payload = { type: 'remote_skill', slot, seat };
+    // Authoritative Host (seat 0) needs Guest's cast skill_id so physics/state_sync stay exact.
+    // Guest (seat 1) NEVER receives Host's skill_id until Guest's own turn begins via state_sync!
+    if (seat === 1 && typeof msg.skill_id === 'string' && ALLOWED_SKILLS.has(msg.skill_id)) {
+      payload.skill_id = msg.skill_id;
+      if (msg.skill_id === 'cerveja' && Array.isArray(msg.beer_pos) && msg.beer_pos.length === 2) {
+        const bx = Number(msg.beer_pos[0]);
+        const by = Number(msg.beer_pos[1]);
+        if (Number.isFinite(bx) && Number.isFinite(by)) {
+          payload.beer_pos = [Math.max(-0.5, Math.min(0.5, bx)), Math.max(-0.32, Math.min(0.32, by))];
+        }
+      }
+    }
+    broadcastRoom(room, payload, client.id);
     return;
   }
 
