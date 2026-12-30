@@ -314,7 +314,42 @@ async function run() {
     const rewardA = await waitForMsg(a.queue, (m) => m.type === 'profile_state' && m.match_reward && !m.match_reward.is_bot, 'pvp reward A');
     assert.strictEqual(rewardA.match_reward.delta, 15, 'free PvP win grants +15 chips');
     assert.deepStrictEqual(rewardA.match_reward.series, [1, 0], 'series must increment to [1, 0]');
-    console.log('[OK] Pagamento PvP e placar da série validados no servidor!');
+    assert.ok(rewardA.profile.tag && /^[A-Z0-9]{4}$/.test(rewardA.profile.tag), 'profile must expose 4-char immutable tag');
+    console.log('[OK] Pagamento PvP, tag imutável e placar da série validados no servidor!');
+
+    // 10b. Verify Ranking endpoint (/leaderboard + WS get_leaderboard)
+    const lbHttp = await fetch(`${httpUrl}/leaderboard?limit=10`);
+    assert.strictEqual(lbHttp.status, 200, '/leaderboard must return 200');
+    const lbJson = await lbHttp.json();
+    assert.strictEqual(lbJson.ok, true);
+    assert.ok(Array.isArray(lbJson.rows), '/leaderboard rows must be array');
+    a.ws.send(JSON.stringify({ type: 'get_leaderboard' }));
+    const lbWs = await waitForMsg(a.queue, (m) => m.type === 'leaderboard_data', 'leaderboard_data');
+    assert.strictEqual(lbWs.self_tag, rewardA.profile.tag, 'leaderboard_data must return matching self_tag');
+    console.log('[OK] Endpoint /leaderboard e WS get_leaderboard validados!');
+
+    // 10c. Verify Matchmaking ("Fila Rápida") matches 2 real players into an auto-created PvP room!
+    const q1 = await connectClient(wsUrl);
+    const q2 = await connectClient(wsUrl);
+    await waitForMsg(q1.queue, (m) => m.type === 'welcome', 'welcome q1');
+    await waitForMsg(q2.queue, (m) => m.type === 'welcome', 'welcome q2');
+    q1.ws.send(JSON.stringify({ type: 'hello', name: 'Fila1' }));
+    q2.ws.send(JSON.stringify({ type: 'hello', name: 'Fila2' }));
+    await waitForMsg(q1.queue, (m) => m.type === 'profile_state', 'prof q1');
+    await waitForMsg(q2.queue, (m) => m.type === 'profile_state', 'prof q2');
+
+    q1.ws.send(JSON.stringify({ type: 'queue_join', bet: 0, fast_mode: false }));
+    const q1Wait = await waitForMsg(q1.queue, (m) => m.type === 'queue_status' && m.searching === true, 'q1 searching');
+    assert.strictEqual(q1Wait.searching, true);
+
+    q2.ws.send(JSON.stringify({ type: 'queue_join', bet: 0, fast_mode: false }));
+    const q1Match = await waitForMsg(q1.queue, (m) => m.type === 'match_started', 'q1 match_started');
+    const q2Match = await waitForMsg(q2.queue, (m) => m.type === 'match_started', 'q2 match_started');
+    assert.strictEqual(q1Match.room.code, q2Match.room.code, 'matchmaking must place both players in same room');
+    assert.strictEqual(q1Match.seed, q2Match.seed, 'matchmaking room must share same seed');
+    q1.ws.close();
+    q2.ws.close();
+    console.log('[OK] Fila Rápida (matchmaking real) pareou 2 jogadores automaticamente!');
 
     const logsJsonRes = await fetch(`${httpUrl}/logs?format=json`);
     assert.strictEqual(logsJsonRes.status, 200, '/logs?format=json must return 200');

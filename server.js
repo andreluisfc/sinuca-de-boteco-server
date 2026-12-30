@@ -6,6 +6,7 @@ const path = require('path');
 const crypto = require('crypto');
 const { WebSocketServer } = require('ws');
 const { createProfileStore } = require('./profile_store');
+const { createDbStore } = require('./db_store');
 
 const PORT = Number(process.env.PORT || 3000);
 const PUBLIC_DIR = path.join(__dirname, 'public');
@@ -17,6 +18,7 @@ const MAX_EVENTS_PER_MATCH = 300;
 const DESYNC_DELTA_THRESHOLD = 0.005; // 5mm
 const LOG_TOKEN = (process.env.LOG_TOKEN || '').trim();
 const profileStore = createProfileStore(process.env.PROFILE_SECRET || '');
+const dbStore = createDbStore(process.env.SUPABASE_URL || '', process.env.SUPABASE_SERVICE_ROLE_KEY || '');
 const ALLOWED_TAUNTS = new Set(['laugh', 'horn', 'ihhh', 'clap', 'chicken', 'boo']);
 const ALLOWED_SKILLS = new Set([
   'astigmatismo', 'vesgueira', 'parkinson', 'miopia', 'cachaca',
@@ -51,6 +53,22 @@ const clients = new Map();
 const matchLogs = [];
 /** @type {Map<string, any>} */
 const matchLogById = new Map();
+/** @type {Array<{clientId: string, bet: number, fastMode: boolean, rules: any, joinedAt: number}>} */
+const matchQueue = [];
+
+function removeFromQueue(clientId) {
+  const idx = matchQueue.findIndex((q) => q.clientId === clientId);
+  if (idx !== -1) {
+    matchQueue.splice(idx, 1);
+    broadcastQueueCount();
+    return true;
+  }
+  return false;
+}
+
+function broadcastQueueCount() {
+  broadcastAll({ type: 'queue_count', count: matchQueue.length });
+}
 
 function escapeHtml(val) {
   return String(val ?? '')
@@ -582,10 +600,29 @@ const server = http.createServer((req, res) => {
       ok: true,
       rooms: rooms.size,
       clients: clients.size,
+      queue_size: matchQueue.length,
+      db_enabled: dbStore.enabled,
+      db_ok: dbStore.status().ok,
       match_logs: matchLogs.length,
       desyncs_total: matchLogs.reduce((acc, m) => acc + m.desync_count, 0),
       uptime_s: Math.floor(process.uptime()),
     }));
+    return;
+  }
+
+  if (pathname === '/leaderboard') {
+    const limitParam = Math.max(1, Math.min(50, Number(reqUrl.searchParams.get('limit') || 20) || 20));
+    dbStore.getLeaderboard(limitParam).then((rows) => {
+      res.writeHead(200, {
+        'Content-Type': 'application/json; charset=utf-8',
+        'Cache-Control': 'no-store',
+        'Access-Control-Allow-Origin': '*',
+      });
+      res.end(JSON.stringify({ ok: true, enabled: dbStore.enabled, rows }));
+    }).catch(() => {
+      res.writeHead(500, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
+      res.end(JSON.stringify({ ok: false, enabled: dbStore.enabled, rows: [] }));
+    });
     return;
   }
 
@@ -692,8 +729,10 @@ wss.on('connection', (ws) => {
     type: 'welcome',
     id,
     rooms: getRoomList(),
+    queue_count: matchQueue.length,
+    leaderboard_enabled: dbStore.enabled,
     shop: profileStore.SHOP_ITEMS,
-    persistent_profiles: profileStore.hasPersistentSecret,
+    persistent_profiles: profileStore.hasPersistentSecret || dbStore.enabled,
   });
 
   ws.on('pong', () => {
@@ -712,18 +751,23 @@ wss.on('connection', (ws) => {
   });
 
   ws.on('close', () => {
+    removeFromQueue(id);
     leaveCurrentRoom(client, true);
     clients.delete(id);
   });
 
   ws.on('error', () => {
+    removeFromQueue(id);
     leaveCurrentRoom(client, true);
     clients.delete(id);
   });
 });
 
-function sendProfileState(client, extra = {}) {
+function sendProfileState(client, extra = {}, persistDb = true) {
   const token = profileStore.encodeToken(client.profile);
+  if (persistDb && dbStore.enabled) {
+    void dbStore.upsertProfile(client.profile);
+  }
   send(client.ws, {
     type: 'profile_state',
     profile: profileStore.publicProfile(client.profile),
@@ -744,15 +788,139 @@ function handleMessage(client, msg) {
   if (t === 'hello') {
     const rawName = sanitizeText(msg.name, 18, '');
     const loaded = profileStore.loadOrCreate(msg.profile_token, rawName);
-    client.profile = loaded.profile;
-    if (rawName) {
-      client.profile.name = rawName;
-    } else if (!client.profile.name) {
-      client.profile.name = 'Jogador';
+    const finalizeHello = (prof, tamperedFlag, replayedFlag) => {
+      client.profile = prof;
+      if (rawName) {
+        client.profile.name = rawName;
+      } else if (!client.profile.name) {
+        client.profile.name = 'Jogador';
+      }
+      client.name = client.profile.name;
+      sendProfileState(client, { tampered: tamperedFlag, replayed: replayedFlag });
+      send(client.ws, { type: 'rooms_list', rooms: getRoomList() });
+      send(client.ws, { type: 'queue_count', count: matchQueue.length });
+    };
+    if (dbStore.enabled && msg.profile_token && !loaded.tampered && !loaded.replayed) {
+      dbStore.getProfile(loaded.profile.id).then((dbRow) => {
+        if (dbRow && Number(dbRow.rev) > Number(loaded.profile.rev)) {
+          // Cross-restart anti-replay: reject older token than authoritative Postgres row
+          finalizeHello(profileStore.createFreshProfile(rawName), false, true);
+          return;
+        }
+        finalizeHello(loaded.profile, loaded.tampered, loaded.replayed);
+      }).catch(() => {
+        finalizeHello(loaded.profile, loaded.tampered, loaded.replayed);
+      });
+      return;
     }
-    client.name = client.profile.name;
-    sendProfileState(client, { tampered: loaded.tampered, replayed: loaded.replayed });
-    send(client.ws, { type: 'rooms_list', rooms: getRoomList() });
+    finalizeHello(loaded.profile, loaded.tampered, loaded.replayed);
+    return;
+  }
+
+  if (t === 'get_leaderboard') {
+    if (!rateLimitOk(client, 'lb', 500)) return;
+    dbStore.getLeaderboard(20).then((rows) => {
+      send(client.ws, {
+        type: 'leaderboard_data',
+        enabled: dbStore.enabled,
+        rows,
+        self_id: client.profile.id,
+        self_tag: client.profile.tag || dbStore.deriveTag(client.profile.id),
+      });
+    }).catch(() => {
+      send(client.ws, {
+        type: 'leaderboard_data',
+        enabled: dbStore.enabled,
+        rows: [],
+        self_id: client.profile.id,
+        self_tag: client.profile.tag || dbStore.deriveTag(client.profile.id),
+      });
+    });
+    return;
+  }
+
+  if (t === 'queue_join') {
+    if (!rateLimitOk(client, 'queue', 400)) return;
+    const safeBet = Math.max(0, Math.min(500, Number.isFinite(Number(msg.bet)) ? Math.round(Number(msg.bet)) : 0));
+    if (safeBet > 0 && client.profile.chips < safeBet) {
+      send(client.ws, { type: 'join_error', message: `Você precisa de ${safeBet} fichas para entrar na fila (tem ${client.profile.chips}).` });
+      return;
+    }
+    const fastMode = Boolean(msg.fast_mode);
+    const rules = safeRules(msg.rules);
+    leaveCurrentRoom(client, true);
+    removeFromQueue(client.id);
+
+    // Find another real waiting player on same bet (prefer matching fastMode)
+    let matchIdx = matchQueue.findIndex((q) => q.bet === safeBet && q.fastMode === fastMode && clients.has(q.clientId) && q.clientId !== client.id);
+    if (matchIdx === -1) {
+      matchIdx = matchQueue.findIndex((q) => q.bet === safeBet && clients.has(q.clientId) && q.clientId !== client.id);
+    }
+    if (matchIdx !== -1) {
+      const [otherEntry] = matchQueue.splice(matchIdx, 1);
+      const other = clients.get(otherEntry.clientId);
+      if (other && other.ws.readyState === 1 && (safeBet === 0 || other.profile.chips >= safeBet)) {
+        const code = generateRoomCode();
+        const room = {
+          code,
+          name: `Fila #${code}`,
+          mode: 'pvp',
+          passwordHash: null,
+          players: [
+            { id: other.id, name: other.name, avatar: other.profile.avatar },
+            { id: client.id, name: client.name, avatar: client.profile.avatar },
+          ],
+          inMatch: true,
+          matchSettled: false,
+          series: [0, 0],
+          rules: otherEntry.rules || rules,
+          felt: other.profile.felt || 'verde',
+          cue: other.profile.cue || 'classico',
+          bet: safeBet,
+          fastMode: otherEntry.fastMode || fastMode,
+          seed: crypto.randomInt(1, 2147483000),
+          createdAt: Date.now(),
+        };
+        rooms.set(code, room);
+        other.roomCode = code;
+        client.roomCode = code;
+        const pub = publicRoom(room);
+        send(other.ws, { type: 'queue_status', searching: false, matched: true });
+        send(client.ws, { type: 'queue_status', searching: false, matched: true });
+        send(other.ws, { type: 'room_joined', room: pub, seat: 0 });
+        send(client.ws, { type: 'room_joined', room: pub, seat: 1 });
+        startMatchLog(room, 'matchmaking');
+        broadcastRoom(room, {
+          type: 'match_started',
+          room: pub,
+          seed: room.seed,
+          rules: room.rules,
+          felt: room.felt,
+          cue: room.cue,
+          bet: room.bet,
+          fast_mode: room.fastMode,
+        });
+        broadcastQueueCount();
+        broadcastRoomList();
+        return;
+      }
+    }
+
+    matchQueue.push({
+      clientId: client.id,
+      bet: safeBet,
+      fastMode,
+      rules,
+      joinedAt: Date.now(),
+    });
+    send(client.ws, { type: 'queue_status', searching: true, bet: safeBet, count: matchQueue.length });
+    broadcastQueueCount();
+    return;
+  }
+
+  if (t === 'queue_leave') {
+    removeFromQueue(client.id);
+    send(client.ws, { type: 'queue_status', searching: false, count: matchQueue.length });
     return;
   }
 
@@ -767,7 +935,23 @@ function handleMessage(client, msg) {
         const seat = seatOf(room, client.id);
         if (seat !== -1 && room.players[seat]) {
           room.players[seat].name = client.name;
-          broadcastRoom(room, { type: 'room_updated', room: publicRoom(room) });
+          if (dbStore.enabled) {
+          const p0 = room.players[0] ? clients.get(room.players[0].id) : null;
+          const p1 = room.players[1] ? clients.get(room.players[1].id) : null;
+          const winnerClient = winSeat === 0 ? p0 : p1;
+          const loserClient = winSeat === 0 ? p1 : p0;
+          void dbStore.recordMatch({
+            id: room.activeMatchLog ? room.activeMatchLog.id : makeMatchId(),
+            room_code: room.code,
+            mode: 'pvp',
+            winner_id: winnerClient ? winnerClient.profile.id : null,
+            loser_id: loserClient ? loserClient.profile.id : null,
+            bet: room.bet,
+            shots_count: room.activeMatchLog ? room.activeMatchLog.shots_count : 0,
+            skills_count: room.activeMatchLog ? room.activeMatchLog.skills_count : 0,
+          });
+        }
+        broadcastRoom(room, { type: 'room_updated', room: publicRoom(room) });
           broadcastRoomList();
         }
       }
@@ -796,7 +980,23 @@ function handleMessage(client, msg) {
         const seat = seatOf(room, client.id);
         if (seat !== -1 && room.players[seat]) {
           room.players[seat].avatar = client.profile.avatar;
-          broadcastRoom(room, { type: 'room_updated', room: publicRoom(room) });
+          if (dbStore.enabled) {
+          const p0 = room.players[0] ? clients.get(room.players[0].id) : null;
+          const p1 = room.players[1] ? clients.get(room.players[1].id) : null;
+          const winnerClient = winSeat === 0 ? p0 : p1;
+          const loserClient = winSeat === 0 ? p1 : p0;
+          void dbStore.recordMatch({
+            id: room.activeMatchLog ? room.activeMatchLog.id : makeMatchId(),
+            room_code: room.code,
+            mode: 'pvp',
+            winner_id: winnerClient ? winnerClient.profile.id : null,
+            loser_id: loserClient ? loserClient.profile.id : null,
+            bet: room.bet,
+            shots_count: room.activeMatchLog ? room.activeMatchLog.shots_count : 0,
+            skills_count: room.activeMatchLog ? room.activeMatchLog.skills_count : 0,
+          });
+        }
+        broadcastRoom(room, { type: 'room_updated', room: publicRoom(room) });
           broadcastRoomList();
         }
       }
@@ -816,7 +1016,23 @@ function handleMessage(client, msg) {
         const seat = seatOf(room, client.id);
         if (seat !== -1 && room.players[seat]) {
           room.players[seat].avatar = client.profile.avatar;
-          broadcastRoom(room, { type: 'room_updated', room: publicRoom(room) });
+          if (dbStore.enabled) {
+          const p0 = room.players[0] ? clients.get(room.players[0].id) : null;
+          const p1 = room.players[1] ? clients.get(room.players[1].id) : null;
+          const winnerClient = winSeat === 0 ? p0 : p1;
+          const loserClient = winSeat === 0 ? p1 : p0;
+          void dbStore.recordMatch({
+            id: room.activeMatchLog ? room.activeMatchLog.id : makeMatchId(),
+            room_code: room.code,
+            mode: 'pvp',
+            winner_id: winnerClient ? winnerClient.profile.id : null,
+            loser_id: loserClient ? loserClient.profile.id : null,
+            bet: room.bet,
+            shots_count: room.activeMatchLog ? room.activeMatchLog.shots_count : 0,
+            skills_count: room.activeMatchLog ? room.activeMatchLog.skills_count : 0,
+          });
+        }
+        broadcastRoom(room, { type: 'room_updated', room: publicRoom(room) });
         }
       }
     }
@@ -864,6 +1080,7 @@ function handleMessage(client, msg) {
       send(client.ws, { type: 'join_error', message: 'Servidor cheio no momento. Tente em instantes.' });
       return;
     }
+    removeFromQueue(client.id);
     leaveCurrentRoom(client, true);
     const mode = 'pvp';
     const isPrivate = Boolean(msg.private);
@@ -940,6 +1157,7 @@ function handleMessage(client, msg) {
       return;
     }
 
+    removeFromQueue(client.id);
     leaveCurrentRoom(client, true);
     const seat = room.players[0] ? 1 : 0;
     room.players[seat] = { id: client.id, name: client.name, avatar: client.profile.avatar };
@@ -1231,6 +1449,22 @@ function handleMessage(client, msg) {
           const won = (s === winSeat);
           const delta = profileStore.applyMatchOutcome(pc.profile, won, room.bet, false);
           sendProfileState(pc, { match_reward: { delta, won, is_bot: false, series: room.series } });
+        }
+        if (dbStore.enabled) {
+          const p0 = room.players[0] ? clients.get(room.players[0].id) : null;
+          const p1 = room.players[1] ? clients.get(room.players[1].id) : null;
+          const winnerClient = winSeat === 0 ? p0 : p1;
+          const loserClient = winSeat === 0 ? p1 : p0;
+          void dbStore.recordMatch({
+            id: room.activeMatchLog ? room.activeMatchLog.id : makeMatchId(),
+            room_code: room.code,
+            mode: 'pvp',
+            winner_id: winnerClient ? winnerClient.profile.id : null,
+            loser_id: loserClient ? loserClient.profile.id : null,
+            bet: room.bet,
+            shots_count: room.activeMatchLog ? room.activeMatchLog.shots_count : 0,
+            skills_count: room.activeMatchLog ? room.activeMatchLog.skills_count : 0,
+          });
         }
         broadcastRoom(room, { type: 'room_updated', room: publicRoom(room) });
       }

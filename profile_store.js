@@ -1,6 +1,7 @@
 'use strict';
 
 const crypto = require('crypto');
+const { deriveTag } = require('./db_store');
 
 const START_CHIPS = 100;
 const MAX_CHIPS = 999999;
@@ -86,6 +87,9 @@ function createProfileStore(secretEnv) {
     const id = (typeof p.id === 'string' && /^u-[a-z0-9]{8,20}$/i.test(p.id))
       ? p.id
       : 'u-' + crypto.randomBytes(6).toString('hex');
+    const tag = (typeof p.tag === 'string' && /^[A-Z0-9]{4}$/.test(p.tag))
+      ? p.tag
+      : deriveTag(id);
     const felts = Array.isArray(p.unlocked_felts)
       ? Array.from(new Set(['verde', ...p.unlocked_felts.filter((x) => VALID_FELT_IDS.has(x))]))
       : ['verde'];
@@ -105,6 +109,7 @@ function createProfileStore(secretEnv) {
     return {
       v: 1,
       id,
+      tag,
       rev: safeInt(p.rev, 1, 1, 1000000000),
       name: (typeof p.name === 'string' ? p.name.replace(/[\u0000-\u001f\u007f]/g, '').trim().slice(0, 18) : ''),
       chips: safeInt(p.chips, START_CHIPS, 0, MAX_CHIPS),
@@ -314,6 +319,7 @@ function createProfileStore(secretEnv) {
     const rescueReady = profile.chips < RESCUE_THRESHOLD && (now - profile.rescue_ts >= RESCUE_COOLDOWN_MS);
     return {
       id: profile.id,
+      tag: profile.tag || deriveTag(profile.id),
       name: profile.name,
       chips: profile.chips,
       wins: profile.wins,
@@ -341,6 +347,8 @@ function createProfileStore(secretEnv) {
     VALID_AVATAR_IDS,
     hasPersistentSecret,
     loadOrCreate,
+    createFreshProfile,
+    normalizeProfile,
     encodeToken,
     bump,
     buyItem,
