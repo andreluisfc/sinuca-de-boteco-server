@@ -201,6 +201,53 @@ async function run() {
     assert.deepStrictEqual(rStateRevealed.state.active_curses[0], [], 'guest must not peek at host queued curse');
     console.log('[OK] Mira, tacada determinística, tapa, vaia, chat, privacidade/revelação de skills e snapshot testados!');
 
+    // 9. Send a clean sync_report and a flagged desync sync_report, then verify /logs endpoints!
+    b.ws.send(JSON.stringify({
+      type: 'sync_report',
+      report: { shot_seq: 1, max_delta: 0.0002, worst_ball: 3, pocket_diffs: [], turn_local: 0, turn_host: 0, fps_hint: 60 },
+    }));
+    await new Promise((r) => setTimeout(r, 150));
+    b.ws.send(JSON.stringify({
+      type: 'sync_report',
+      report: {
+        shot_seq: 2, max_delta: 0.042, worst_ball: 10,
+        pocket_diffs: [{ id: 10, local: false, host: true }],
+        turn_local: 0, turn_host: 1, turn_mismatch: true,
+        curses_local: [], curses_host: ['vesgueira'], curse_mismatch: false,
+        skill_counts_local: [1, 1], skill_counts_host: [1, 1], skill_count_mismatch: false,
+        beer_mismatch: false, local_was_rolling: true, fps_hint: 45,
+      },
+    }));
+    await new Promise((r) => setTimeout(r, 200));
+
+    const logsJsonRes = await fetch(`${httpUrl}/logs?format=json`);
+    assert.strictEqual(logsJsonRes.status, 200, '/logs?format=json must return 200');
+    const logsJson = await logsJsonRes.json();
+    assert.ok(logsJson.total >= 1, 'should have at least 1 logged match');
+    const matchSummary = logsJson.matches.find((m) => m.room_code === code);
+    assert.ok(matchSummary, 'match summary for test room must exist');
+    assert.strictEqual(matchSummary.desync_count, 1, 'should count exactly 1 desync report');
+    assert.strictEqual(matchSummary.pocket_diff_count, 1, 'should count 1 pocket diff');
+    assert.strictEqual(matchSummary.max_ball_delta, 0.042, 'max_ball_delta should match');
+
+    const desyncRes = await fetch(`${httpUrl}/logs/desyncs`);
+    assert.strictEqual(desyncRes.status, 200, '/logs/desyncs must return 200');
+    const desyncJson = await desyncRes.json();
+    assert.ok(desyncJson.matches.some((m) => m.id === matchSummary.id), 'desyncs endpoint must include flagged match');
+
+    const detailRes = await fetch(`${httpUrl}/logs/${encodeURIComponent(matchSummary.id)}`);
+    assert.strictEqual(detailRes.status, 200, '/logs/:id must return 200');
+    const detail = await detailRes.json();
+    assert.ok(Array.isArray(detail.events) && detail.events.length >= 6, 'detail must include event timeline');
+    assert.ok(detail.events.some((e) => e.kind === 'skill_use' && e.skill_id === 'vesgueira'), 'server log records cast skill_id for debugging');
+    assert.ok(detail.events.some((e) => e.kind === 'sync_report' && e.is_desync === true), 'detail includes flagged sync_report');
+
+    const htmlRes = await fetch(`${httpUrl}/logs`);
+    assert.strictEqual(htmlRes.status, 200, '/logs HTML must return 200');
+    const html = await htmlRes.text();
+    assert.ok(html.includes(code), '/logs HTML should render the room code');
+    console.log(`[OK] Logs da partida (${matchSummary.id}) e endpoints /logs, /logs/desyncs, /logs/:id validados!`);
+
     console.log('ALL_ONLINE_TESTS_PASSED');
   } finally {
     if (a) a.ws.close();
