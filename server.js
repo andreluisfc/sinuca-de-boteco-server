@@ -5,6 +5,7 @@ const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 const { WebSocketServer } = require('ws');
+const { createProfileStore } = require('./profile_store');
 
 const PORT = Number(process.env.PORT || 3000);
 const PUBLIC_DIR = path.join(__dirname, 'public');
@@ -15,10 +16,12 @@ const MAX_MATCH_LOGS = 50;
 const MAX_EVENTS_PER_MATCH = 300;
 const DESYNC_DELTA_THRESHOLD = 0.005; // 5mm
 const LOG_TOKEN = (process.env.LOG_TOKEN || '').trim();
+const profileStore = createProfileStore(process.env.PROFILE_SECRET || '');
 const ALLOWED_TAUNTS = new Set(['laugh', 'horn', 'ihhh', 'clap', 'chicken', 'boo']);
 const ALLOWED_SKILLS = new Set([
   'astigmatismo', 'vesgueira', 'parkinson', 'miopia', 'cachaca',
   'daltonismo', 'ventilador', 'apagao', 'borracha', 'soluco', 'cerveja',
+  'olho_vidro', 'espelho', 'terremoto', 'fantasma',
 ]);
 const CODE_LETTERS = 'ABCDEFGHJKLMNPQRSTUVWXYZ';
 
@@ -214,10 +217,13 @@ function sanitizeSyncReport(raw) {
   const curseMismatch = Boolean(src.curse_mismatch);
   const skillCountMismatch = Boolean(src.skill_count_mismatch);
   const beerMismatch = Boolean(src.beer_mismatch);
+  const localWasRolling = Boolean(src.local_was_rolling);
+  // Ignore transient turn_mismatch caused purely by Guest still rolling the last frames of a synced shot
+  const realTurnMismatch = turnMismatch && !localWasRolling;
   const isDesync = (
     maxDelta > DESYNC_DELTA_THRESHOLD ||
     pocketDiffs.length > 0 ||
-    turnMismatch ||
+    realTurnMismatch ||
     curseMismatch ||
     skillCountMismatch ||
     beerMismatch
@@ -358,6 +364,8 @@ function publicRoom(room) {
     name: room.name,
     host: host ? host.name : 'Host',
     guest: guestName,
+    host_avatar: host && host.avatar ? host.avatar : 'osmar',
+    guest_avatar: guest && guest.avatar ? guest.avatar : '',
     private: Boolean(room.passwordHash),
     mode: 'pvp',
     players: playerCount,
@@ -370,6 +378,7 @@ function publicRoom(room) {
     fast_mode: Boolean(room.fastMode),
     host_id: host ? host.id : '',
     guest_id: guest ? guest.id : '',
+    series: Array.isArray(room.series) ? room.series : [0, 0],
   };
 }
 
@@ -671,6 +680,7 @@ wss.on('connection', (ws) => {
   const client = {
     id,
     name: 'Jogador',
+    profile: profileStore.loadOrCreate('', '').profile,
     roomCode: null,
     ws,
     isAlive: true,
@@ -682,6 +692,8 @@ wss.on('connection', (ws) => {
     type: 'welcome',
     id,
     rooms: getRoomList(),
+    shop: profileStore.SHOP_ITEMS,
+    persistent_profiles: profileStore.hasPersistentSecret,
   });
 
   ws.on('pong', () => {
@@ -710,6 +722,17 @@ wss.on('connection', (ws) => {
   });
 });
 
+function sendProfileState(client, extra = {}) {
+  const token = profileStore.encodeToken(client.profile);
+  send(client.ws, {
+    type: 'profile_state',
+    profile: profileStore.publicProfile(client.profile),
+    token,
+    shop: profileStore.SHOP_ITEMS,
+    ...extra,
+  });
+}
+
 function handleMessage(client, msg) {
   const t = msg.type;
 
@@ -718,8 +741,26 @@ function handleMessage(client, msg) {
     return;
   }
 
-  if (t === 'hello' || t === 'set_name') {
+  if (t === 'hello') {
+    const rawName = sanitizeText(msg.name, 18, '');
+    const loaded = profileStore.loadOrCreate(msg.profile_token, rawName);
+    client.profile = loaded.profile;
+    if (rawName) {
+      client.profile.name = rawName;
+    } else if (!client.profile.name) {
+      client.profile.name = 'Jogador';
+    }
+    client.name = client.profile.name;
+    sendProfileState(client, { tampered: loaded.tampered, replayed: loaded.replayed });
+    send(client.ws, { type: 'rooms_list', rooms: getRoomList() });
+    return;
+  }
+
+  if (t === 'set_name') {
     client.name = sanitizeText(msg.name, 18, 'Jogador');
+    client.profile.name = client.name;
+    profileStore.bump(client.profile);
+    sendProfileState(client);
     if (client.roomCode) {
       const room = rooms.get(client.roomCode);
       if (room) {
@@ -731,8 +772,83 @@ function handleMessage(client, msg) {
         }
       }
     }
-    if (t === 'hello') {
-      send(client.ws, { type: 'rooms_list', rooms: getRoomList() });
+    return;
+  }
+
+  if (t === 'set_tutorial_seen') {
+    if (!client.profile.tutorial_seen) {
+      client.profile.tutorial_seen = true;
+      profileStore.bump(client.profile);
+      sendProfileState(client);
+    }
+    return;
+  }
+
+  if (t === 'set_loadout') {
+    const felt = typeof msg.felt === 'string' ? msg.felt : null;
+    const cue = typeof msg.cue === 'string' ? msg.cue : null;
+    const avatar = typeof msg.avatar === 'string' ? msg.avatar : null;
+    profileStore.setLoadout(client.profile, felt, cue, avatar);
+    sendProfileState(client);
+    if (client.roomCode) {
+      const room = rooms.get(client.roomCode);
+      if (room) {
+        const seat = seatOf(room, client.id);
+        if (seat !== -1 && room.players[seat]) {
+          room.players[seat].avatar = client.profile.avatar;
+          broadcastRoom(room, { type: 'room_updated', room: publicRoom(room) });
+          broadcastRoomList();
+        }
+      }
+    }
+    return;
+  }
+
+  if (t === 'buy_item') {
+    if (!rateLimitOk(client, 'buy', 180)) return;
+    const category = String(msg.category || '');
+    const id = String(msg.id || '');
+    const res = profileStore.buyItem(client.profile, category, id);
+    sendProfileState(client, { shop_result: res });
+    if (res.ok && category === 'avatar' && client.roomCode) {
+      const room = rooms.get(client.roomCode);
+      if (room) {
+        const seat = seatOf(room, client.id);
+        if (seat !== -1 && room.players[seat]) {
+          room.players[seat].avatar = client.profile.avatar;
+          broadcastRoom(room, { type: 'room_updated', room: publicRoom(room) });
+        }
+      }
+    }
+    return;
+  }
+
+  if (t === 'claim_daily') {
+    if (!rateLimitOk(client, 'daily', 400)) return;
+    const res = profileStore.claimDaily(client.profile);
+    sendProfileState(client, { daily_result: res });
+    return;
+  }
+
+  if (t === 'claim_rescue') {
+    if (!rateLimitOk(client, 'rescue', 400)) return;
+    const res = profileStore.claimRescue(client.profile);
+    sendProfileState(client, { rescue_result: res });
+    return;
+  }
+
+  if (t === 'start_bot_match') {
+    const res = profileStore.startBotMatch(client.profile, msg.bot_level, msg.bet);
+    send(client.ws, { type: 'bot_match_ack', ...res });
+    return;
+  }
+
+  if (t === 'finish_bot_match') {
+    const res = profileStore.finishBotMatch(client.profile, String(msg.match_token || ''), Boolean(msg.won));
+    if (res.ok) {
+      sendProfileState(client, { match_reward: { delta: res.delta, won: Boolean(msg.won), is_bot: true } });
+    } else {
+      send(client.ws, { type: 'bot_match_error', reason: res.reason });
     }
     return;
   }
@@ -756,18 +872,25 @@ function handleMessage(client, msg) {
       send(client.ws, { type: 'join_error', message: 'Digite uma senha para criar sala privada.' });
       return;
     }
+    const safeBet = Math.max(0, Math.min(500, Number.isFinite(Number(msg.bet)) ? Math.round(Number(msg.bet)) : 0));
+    if (safeBet > 0 && client.profile.chips < safeBet) {
+      send(client.ws, { type: 'join_error', message: `Você precisa de ${safeBet} fichas para criar essa mesa (tem ${client.profile.chips}).` });
+      return;
+    }
     const code = generateRoomCode();
     const room = {
       code,
       name: sanitizeText(msg.name, 26, `Mesa de ${client.name}`),
       mode,
       passwordHash: isPrivate ? hashSecret(rawPw) : null,
-      players: [{ id: client.id, name: client.name }, null],
+      players: [{ id: client.id, name: client.name, avatar: client.profile.avatar }, null],
       inMatch: false,
+      matchSettled: false,
+      series: [0, 0],
       rules: safeRules(msg.rules),
-      felt: ['verde', 'vinho', 'azul'].includes(msg.felt) ? msg.felt : 'verde',
-      cue: ['classico', 'ouro', 'brasil'].includes(msg.cue) ? msg.cue : 'classico',
-      bet: Math.max(0, Math.min(500, Number.isFinite(Number(msg.bet)) ? Math.round(Number(msg.bet)) : 0)),
+      felt: profileStore.VALID_FELT_IDS.has(msg.felt) ? msg.felt : 'verde',
+      cue: profileStore.VALID_CUE_IDS.has(msg.cue) ? msg.cue : 'classico',
+      bet: safeBet,
       fastMode: Boolean(msg.fast_mode),
       seed: crypto.randomInt(1, 2147483000),
       createdAt: Date.now(),
@@ -812,10 +935,15 @@ function handleMessage(client, msg) {
       send(client.ws, { type: 'join_error', message: 'Senha incorreta!' });
       return;
     }
+    if (room.bet > 0 && client.profile.chips < room.bet) {
+      send(client.ws, { type: 'join_error', message: `Você precisa de ${room.bet} fichas para entrar nesta mesa (tem ${client.profile.chips}).` });
+      return;
+    }
 
     leaveCurrentRoom(client, true);
     const seat = room.players[0] ? 1 : 0;
-    room.players[seat] = { id: client.id, name: client.name };
+    room.players[seat] = { id: client.id, name: client.name, avatar: client.profile.avatar };
+    room.series = [0, 0];
     client.roomCode = room.code;
 
     const pub = publicRoom(room);
@@ -848,8 +976,8 @@ function handleMessage(client, msg) {
   if (t === 'update_room') {
     if (seat !== 0) return;
     if (msg.rules) room.rules = safeRules(msg.rules);
-    if (['verde', 'vinho', 'azul'].includes(msg.felt)) room.felt = msg.felt;
-    if (['classico', 'ouro', 'brasil'].includes(msg.cue)) room.cue = msg.cue;
+    if (profileStore.VALID_FELT_IDS.has(msg.felt)) room.felt = msg.felt;
+    if (profileStore.VALID_CUE_IDS.has(msg.cue)) room.cue = msg.cue;
     if (Number.isFinite(Number(msg.bet))) room.bet = Math.max(0, Math.min(500, Math.round(Number(msg.bet))));
     if (typeof msg.fast_mode === 'boolean') room.fastMode = msg.fast_mode;
     room.mode = 'pvp';
@@ -868,12 +996,27 @@ function handleMessage(client, msg) {
       return;
     }
     if (msg.rules) room.rules = safeRules(msg.rules);
-    if (['verde', 'vinho', 'azul'].includes(msg.felt)) room.felt = msg.felt;
-    if (['classico', 'ouro', 'brasil'].includes(msg.cue)) room.cue = msg.cue;
+    if (profileStore.VALID_FELT_IDS.has(msg.felt)) room.felt = msg.felt;
+    if (profileStore.VALID_CUE_IDS.has(msg.cue)) room.cue = msg.cue;
     if (Number.isFinite(Number(msg.bet))) room.bet = Math.max(0, Math.min(500, Math.round(Number(msg.bet))));
     if (typeof msg.fast_mode === 'boolean') room.fastMode = msg.fast_mode;
 
+    // Validate both players can cover the room bet before starting!
+    if (room.bet > 0) {
+      const c0 = room.players[0] ? clients.get(room.players[0].id) : null;
+      const c1 = room.players[1] ? clients.get(room.players[1].id) : null;
+      if (c0 && c0.profile.chips < room.bet) {
+        send(client.ws, { type: 'join_error', message: `${c0.name} não tem ${room.bet} fichas (tem ${c0.profile.chips}).` });
+        return;
+      }
+      if (c1 && c1.profile.chips < room.bet) {
+        send(client.ws, { type: 'join_error', message: `${c1.name} não tem ${room.bet} fichas (tem ${c1.profile.chips}).` });
+        return;
+      }
+    }
+
     room.inMatch = true;
+    room.matchSettled = false;
     room.seed = crypto.randomInt(1, 2147483000);
     startMatchLog(room, t);
     broadcastRoom(room, {
@@ -964,11 +1107,11 @@ function handleMessage(client, msg) {
     const slot = Math.max(0, Math.min(1, Number(msg.slot || 0)));
     const safeSkillId = (typeof msg.skill_id === 'string' && ALLOWED_SKILLS.has(msg.skill_id)) ? msg.skill_id : '';
     let safeBeerPos = null;
-    if (safeSkillId === 'cerveja' && Array.isArray(msg.beer_pos) && msg.beer_pos.length === 2) {
+    if ((safeSkillId === 'cerveja' || safeSkillId === 'fantasma') && Array.isArray(msg.beer_pos) && msg.beer_pos.length === 2) {
       const bx = Number(msg.beer_pos[0]);
       const by = Number(msg.beer_pos[1]);
       if (Number.isFinite(bx) && Number.isFinite(by)) {
-        safeBeerPos = [Math.max(-0.5, Math.min(0.5, bx)), Math.max(-0.32, Math.min(0.32, by))];
+        safeBeerPos = [Math.max(-0.6, Math.min(0.6, bx)), Math.max(-0.36, Math.min(0.36, by))];
       }
     }
     const payload = { type: 'remote_skill', slot, seat };
@@ -1074,9 +1217,24 @@ function handleMessage(client, msg) {
       active_curses: Array.isArray(st.active_curses) ? st.active_curses : [],
       beer_active: Boolean(st.beer_active),
     });
-    if (st.game_over) {
+    if (st.game_over && !room.matchSettled) {
       room.inMatch = false;
-      endMatchLog(room, 'game_over', Number.isInteger(Number(st.winner)) ? Number(st.winner) : null);
+      room.matchSettled = true;
+      const winSeat = Number.isInteger(Number(st.winner)) ? Number(st.winner) : -1;
+      if (winSeat === 0 || winSeat === 1) {
+        if (!Array.isArray(room.series)) room.series = [0, 0];
+        room.series[winSeat] += 1;
+        for (let s = 0; s < 2; s++) {
+          const pInfo = room.players[s];
+          const pc = pInfo ? clients.get(pInfo.id) : null;
+          if (!pc) continue;
+          const won = (s === winSeat);
+          const delta = profileStore.applyMatchOutcome(pc.profile, won, room.bet, false);
+          sendProfileState(pc, { match_reward: { delta, won, is_bot: false, series: room.series } });
+        }
+        broadcastRoom(room, { type: 'room_updated', room: publicRoom(room) });
+      }
+      endMatchLog(room, 'game_over', winSeat >= 0 ? winSeat : null);
     }
     const targetClient = room.players[1] ? clients.get(room.players[1].id) : null;
     if (targetClient && targetClient.ws.readyState === 1) {

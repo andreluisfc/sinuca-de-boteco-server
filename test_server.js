@@ -87,7 +87,74 @@ async function run() {
     await waitForMsg(b.queue, (m) => m.type === 'welcome', 'welcome B');
     a.ws.send(JSON.stringify({ type: 'hello', name: 'André' }));
     b.ws.send(JSON.stringify({ type: 'hello', name: 'Parceiro' }));
-    console.log('[OK] Dois jogadores conectados via WebSocket');
+    const profA0 = await waitForMsg(a.queue, (m) => m.type === 'profile_state', 'profile_state A');
+    const profB0 = await waitForMsg(b.queue, (m) => m.type === 'profile_state', 'profile_state B');
+    assert.strictEqual(profA0.profile.chips, 100, 'new player starts with 100 chips');
+    assert.ok(profA0.token && profA0.token.startsWith('sp1.'), 'server issues signed sp1 token');
+    console.log('[OK] Dois jogadores conectados via WebSocket com perfis assinados');
+
+    // 2b. Verify tamper rejection, anti-replay, shop, daily bonus & bot match nonce!
+    const parts = profA0.token.split('.');
+    const forgedPayload = Buffer.from(JSON.stringify({ ...JSON.parse(Buffer.from(parts[1], 'base64url').toString('utf8')), chips: 99999 })).toString('base64url');
+    const forgedToken = `${parts[0]}.${forgedPayload}.${parts[2]}`;
+    const cTamper = await connectClient(wsUrl);
+    await waitForMsg(cTamper.queue, (m) => m.type === 'welcome', 'welcome tamper');
+    cTamper.ws.send(JSON.stringify({ type: 'hello', name: 'Espertinho', profile_token: forgedToken }));
+    const tamperRes = await waitForMsg(cTamper.queue, (m) => m.type === 'profile_state', 'tamper profile_state');
+    assert.strictEqual(tamperRes.tampered, true, 'forged token must be flagged tampered');
+    assert.strictEqual(tamperRes.profile.chips, 100, 'forged token must reset chips to 100');
+    cTamper.ws.close();
+
+    // Daily bonus +25 (once!)
+    a.ws.send(JSON.stringify({ type: 'claim_daily' }));
+    const daily1 = await waitForMsg(a.queue, (m) => m.type === 'profile_state' && m.daily_result, 'daily 1');
+    assert.strictEqual(daily1.daily_result.ok, true);
+    assert.strictEqual(daily1.profile.chips, 125);
+    await new Promise((r) => setTimeout(r, 450));
+    a.ws.send(JSON.stringify({ type: 'claim_daily' }));
+    const daily2 = await waitForMsg(a.queue, (m) => m.type === 'profile_state' && m.daily_result, 'daily 2');
+    assert.strictEqual(daily2.daily_result.ok, false);
+    assert.strictEqual(daily2.daily_result.reason, 'already_claimed');
+
+    // Shop buy Madeira (50 chips -> 75 left), reject Neon (300 -> insufficient_chips), reject locked equip
+    a.ws.send(JSON.stringify({ type: 'buy_item', category: 'cue', id: 'madeira' }));
+    const buyOk = await waitForMsg(a.queue, (m) => m.type === 'profile_state' && m.shop_result, 'buy madeira');
+    assert.strictEqual(buyOk.shop_result.ok, true);
+    assert.strictEqual(buyOk.profile.chips, 75);
+    assert.strictEqual(buyOk.profile.cue, 'madeira');
+    await new Promise((r) => setTimeout(r, 250));
+    a.ws.send(JSON.stringify({ type: 'buy_item', category: 'cue', id: 'neon' }));
+    const buyFail = await waitForMsg(a.queue, (m) => m.type === 'profile_state' && m.shop_result, 'buy neon');
+    assert.strictEqual(buyFail.shop_result.ok, false);
+    assert.strictEqual(buyFail.shop_result.reason, 'insufficient_chips');
+    a.ws.send(JSON.stringify({ type: 'set_loadout', felt: 'preto' }));
+    const loadoutRes = await waitForMsg(a.queue, (m) => m.type === 'profile_state', 'locked loadout');
+    assert.strictEqual(loadoutRes.profile.felt, 'verde', 'must not equip locked felt');
+
+    // Replay check: old profA0 token has lower rev than current A profile!
+    const cReplay = await connectClient(wsUrl);
+    await waitForMsg(cReplay.queue, (m) => m.type === 'welcome', 'welcome replay');
+    cReplay.ws.send(JSON.stringify({ type: 'hello', name: 'André', profile_token: profA0.token }));
+    const replayRes = await waitForMsg(cReplay.queue, (m) => m.type === 'profile_state', 'replay profile_state');
+    assert.strictEqual(replayRes.replayed, true, 'stale token must be rejected as replay');
+    assert.strictEqual(replayRes.profile.chips, 100);
+    cReplay.ws.close();
+
+    // Bot match single-use nonce (+20 for Normal win -> 95 chips)
+    a.ws.send(JSON.stringify({ type: 'start_bot_match', bot_level: 1, bet: 0 }));
+    const bmAck = await waitForMsg(a.queue, (m) => m.type === 'bot_match_ack', 'bot_match_ack');
+    assert.strictEqual(bmAck.ok, true);
+    a.ws.send(JSON.stringify({ type: 'finish_bot_match', match_token: bmAck.match_token, won: true }));
+    const bmWin = await waitForMsg(a.queue, (m) => m.type === 'profile_state' && m.match_reward, 'bot win reward');
+    assert.strictEqual(bmWin.match_reward.delta, 20);
+    assert.strictEqual(bmWin.profile.chips, 95);
+    a.ws.send(JSON.stringify({ type: 'finish_bot_match', match_token: bmAck.match_token, won: true }));
+    const bmReuse = await waitForMsg(a.queue, (m) => m.type === 'bot_match_error', 'bot nonce reuse');
+    assert.strictEqual(bmReuse.reason, 'invalid_match');
+    console.log('[OK] Anti-adulteração HMAC, anti-replay, Loja, Bônus Diário e Nonce Bot validados!');
+
+    // 2c. Test 4 new skills accepted & fantasma pos relay!
+    void profB0;
 
     // 3. Create password-protected room & verify password is NEVER leaked
     a.ws.send(JSON.stringify({
@@ -155,6 +222,17 @@ async function run() {
     assert.strictEqual(rGuestSkill.skill_id, 'cerveja', 'authoritative host must receive guest exact skill_id');
     assert.deepStrictEqual(rGuestSkill.beer_pos, [0.12, -0.08], 'beer_pos must relay to host');
 
+    await new Promise((r) => setTimeout(r, 250));
+    b.ws.send(JSON.stringify({ type: 'skill_use', slot: 0, skill_id: 'fantasma', beer_pos: [-0.22, 0.14] }));
+    const rGhostSkill = await waitForMsg(a.queue, (m) => m.type === 'remote_skill' && m.seat === 1 && m.skill_id === 'fantasma', 'remote_skill fantasma');
+    assert.deepStrictEqual(rGhostSkill.beer_pos, [-0.22, 0.14], 'fantasma pos must relay to host');
+    for (const sk of ['olho_vidro', 'espelho', 'terremoto']) {
+      await new Promise((r) => setTimeout(r, 220));
+      b.ws.send(JSON.stringify({ type: 'skill_use', slot: 0, skill_id: sk }));
+      const rNewSk = await waitForMsg(a.queue, (m) => m.type === 'remote_skill' && m.skill_id === sk, `remote_skill ${sk}`);
+      assert.strictEqual(rNewSk.skill_id, sk);
+    }
+
     a.ws.send(JSON.stringify({ type: 'slap', jolt_ang: 0.12, seed: 42 }));
     const rSlap = await waitForMsg(b.queue, (m) => m.type === 'remote_slap', 'remote_slap');
     assert.strictEqual(rSlap.seed, 42, 'slap seed must relay unchanged');
@@ -201,10 +279,15 @@ async function run() {
     assert.deepStrictEqual(rStateRevealed.state.active_curses[0], [], 'guest must not peek at host queued curse');
     console.log('[OK] Mira, tacada determinística, tapa, vaia, chat, privacidade/revelação de skills e snapshot testados!');
 
-    // 9. Send a clean sync_report and a flagged desync sync_report, then verify /logs endpoints!
+    // 9. Verify false-positive turn_mismatch with local_was_rolling: true is NOT flagged,
+    // and real pocket_diff desync IS flagged!
     b.ws.send(JSON.stringify({
       type: 'sync_report',
-      report: { shot_seq: 1, max_delta: 0.0002, worst_ball: 3, pocket_diffs: [], turn_local: 0, turn_host: 0, fps_hint: 60 },
+      report: {
+        shot_seq: 1, max_delta: 0.0012, worst_ball: 3, pocket_diffs: [],
+        turn_local: 0, turn_host: 1, turn_mismatch: true,
+        local_was_rolling: true, fps_hint: 48,
+      },
     }));
     await new Promise((r) => setTimeout(r, 150));
     b.ws.send(JSON.stringify({
@@ -219,6 +302,19 @@ async function run() {
       },
     }));
     await new Promise((r) => setTimeout(r, 200));
+
+    // 10. Settle PvP game_over and confirm server rewards Host (+15 free PvP) & updates series!
+    a.ws.send(JSON.stringify({
+      type: 'state_sync',
+      state: {
+        shot_seq: 3, current_player: 0, game_over: true, winner: 0,
+        player_skills: [[], []], active_curses: [[], []], balls: [],
+      },
+    }));
+    const rewardA = await waitForMsg(a.queue, (m) => m.type === 'profile_state' && m.match_reward && !m.match_reward.is_bot, 'pvp reward A');
+    assert.strictEqual(rewardA.match_reward.delta, 15, 'free PvP win grants +15 chips');
+    assert.deepStrictEqual(rewardA.match_reward.series, [1, 0], 'series must increment to [1, 0]');
+    console.log('[OK] Pagamento PvP e placar da série validados no servidor!');
 
     const logsJsonRes = await fetch(`${httpUrl}/logs?format=json`);
     assert.strictEqual(logsJsonRes.status, 200, '/logs?format=json must return 200');
