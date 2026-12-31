@@ -8,11 +8,11 @@ const LEADERBOARD_CACHE_MS = 15000;
 
 function computeTier(wins) {
   const w = Math.max(0, Math.floor(Number(wins) || 0));
-  if (w >= 20) return { id: 'lenda', pt: 'Lenda do Bar', en: 'Bar Legend', color: '#ff7043' };
-  if (w >= 10) return { id: 'mestre', pt: 'Mestre do Giz', en: 'Chalk Master', color: '#facc15' };
-  if (w >= 5) return { id: 'rei', pt: 'Rei da Ficha', en: 'Chip King', color: '#38bdf8' };
-  if (w >= 2) return { id: 'canto', pt: 'Mesa do Canto', en: 'Corner Regular', color: '#4ade80' };
-  return { id: 'furada', pt: 'Ficha Furada', en: 'Rookie Chip', color: '#94a3b8' };
+  if (w >= 20) return { id: 'lenda', pt: 'Dono da Bola 8', en: '8-Ball Sovereign', color: '#ff7043' };
+  if (w >= 10) return { id: 'mestre', pt: 'Rei da Tabela', en: 'Bank-Shot Boss', color: '#facc15' };
+  if (w >= 5) return { id: 'rei', pt: 'Taco de Ouro', en: 'Golden Cue', color: '#38bdf8' };
+  if (w >= 2) return { id: 'canto', pt: 'Bola Branca na Caçapa', en: 'Scratch Magnet', color: '#4ade80' };
+  return { id: 'furada', pt: 'Rasga-Pano', en: 'Felt Ripper', color: '#94a3b8' };
 }
 
 function calcWinRate(wins, losses) {
