@@ -906,6 +906,7 @@ function handleMessage(client, msg) {
           inMatch: true,
           matchSettled: false,
           series: [0, 0],
+          nextStarter: crypto.randomInt(0, 2),
           rules: otherEntry.rules || rules,
           felt: other.profile.felt || 'verde',
           cue: other.profile.cue || 'classico',
@@ -922,11 +923,14 @@ function handleMessage(client, msg) {
         send(client.ws, { type: 'queue_status', searching: false, matched: true });
         send(other.ws, { type: 'room_joined', room: pub, seat: 0 });
         send(client.ws, { type: 'room_joined', room: pub, seat: 1 });
+        const starter = room.nextStarter;
+        room.nextStarter = 1 - room.nextStarter;
         startMatchLog(room, 'matchmaking');
         broadcastRoom(room, {
           type: 'match_started',
           room: pub,
           seed: room.seed,
+          starting_player: starter,
           rules: room.rules,
           felt: room.felt,
           cue: room.cue,
@@ -968,23 +972,7 @@ function handleMessage(client, msg) {
         const seat = seatOf(room, client.id);
         if (seat !== -1 && room.players[seat]) {
           room.players[seat].name = client.name;
-          if (dbStore.enabled) {
-          const p0 = room.players[0] ? clients.get(room.players[0].id) : null;
-          const p1 = room.players[1] ? clients.get(room.players[1].id) : null;
-          const winnerClient = winSeat === 0 ? p0 : p1;
-          const loserClient = winSeat === 0 ? p1 : p0;
-          void dbStore.recordMatch({
-            id: room.activeMatchLog ? room.activeMatchLog.id : makeMatchId(),
-            room_code: room.code,
-            mode: 'pvp',
-            winner_id: winnerClient ? winnerClient.profile.id : null,
-            loser_id: loserClient ? loserClient.profile.id : null,
-            bet: room.bet,
-            shots_count: room.activeMatchLog ? room.activeMatchLog.shots_count : 0,
-            skills_count: room.activeMatchLog ? room.activeMatchLog.skills_count : 0,
-          });
-        }
-        broadcastRoom(room, { type: 'room_updated', room: publicRoom(room) });
+          broadcastRoom(room, { type: 'room_updated', room: publicRoom(room) });
           broadcastRoomList();
         }
       }
@@ -1013,23 +1001,7 @@ function handleMessage(client, msg) {
         const seat = seatOf(room, client.id);
         if (seat !== -1 && room.players[seat]) {
           room.players[seat].avatar = client.profile.avatar;
-          if (dbStore.enabled) {
-          const p0 = room.players[0] ? clients.get(room.players[0].id) : null;
-          const p1 = room.players[1] ? clients.get(room.players[1].id) : null;
-          const winnerClient = winSeat === 0 ? p0 : p1;
-          const loserClient = winSeat === 0 ? p1 : p0;
-          void dbStore.recordMatch({
-            id: room.activeMatchLog ? room.activeMatchLog.id : makeMatchId(),
-            room_code: room.code,
-            mode: 'pvp',
-            winner_id: winnerClient ? winnerClient.profile.id : null,
-            loser_id: loserClient ? loserClient.profile.id : null,
-            bet: room.bet,
-            shots_count: room.activeMatchLog ? room.activeMatchLog.shots_count : 0,
-            skills_count: room.activeMatchLog ? room.activeMatchLog.skills_count : 0,
-          });
-        }
-        broadcastRoom(room, { type: 'room_updated', room: publicRoom(room) });
+          broadcastRoom(room, { type: 'room_updated', room: publicRoom(room) });
           broadcastRoomList();
         }
       }
@@ -1049,23 +1021,7 @@ function handleMessage(client, msg) {
         const seat = seatOf(room, client.id);
         if (seat !== -1 && room.players[seat]) {
           room.players[seat].avatar = client.profile.avatar;
-          if (dbStore.enabled) {
-          const p0 = room.players[0] ? clients.get(room.players[0].id) : null;
-          const p1 = room.players[1] ? clients.get(room.players[1].id) : null;
-          const winnerClient = winSeat === 0 ? p0 : p1;
-          const loserClient = winSeat === 0 ? p1 : p0;
-          void dbStore.recordMatch({
-            id: room.activeMatchLog ? room.activeMatchLog.id : makeMatchId(),
-            room_code: room.code,
-            mode: 'pvp',
-            winner_id: winnerClient ? winnerClient.profile.id : null,
-            loser_id: loserClient ? loserClient.profile.id : null,
-            bet: room.bet,
-            shots_count: room.activeMatchLog ? room.activeMatchLog.shots_count : 0,
-            skills_count: room.activeMatchLog ? room.activeMatchLog.skills_count : 0,
-          });
-        }
-        broadcastRoom(room, { type: 'room_updated', room: publicRoom(room) });
+          broadcastRoom(room, { type: 'room_updated', room: publicRoom(room) });
         }
       }
     }
@@ -1268,12 +1224,18 @@ function handleMessage(client, msg) {
 
     room.inMatch = true;
     room.matchSettled = false;
+    if (typeof room.nextStarter !== 'number') {
+      room.nextStarter = crypto.randomInt(0, 2);
+    }
+    const starter = room.nextStarter;
+    room.nextStarter = 1 - room.nextStarter;
     room.seed = crypto.randomInt(1, 2147483000);
     startMatchLog(room, t);
     broadcastRoom(room, {
       type: 'match_started',
       room: publicRoom(room),
       seed: room.seed,
+      starting_player: starter,
       rules: room.rules,
       felt: room.felt,
       cue: room.cue,

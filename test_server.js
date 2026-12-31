@@ -192,7 +192,9 @@ async function run() {
     const startA = await waitForMsg(a.queue, (m) => m.type === 'match_started', 'match_started A');
     const startB = await waitForMsg(b.queue, (m) => m.type === 'match_started', 'match_started B');
     assert.strictEqual(startA.seed, startB.seed, 'both players must share the same rack seed');
-    console.log('[OK] Partida iniciada sincronizada (mesma semente da mesa)');
+    assert.ok(startA.starting_player === 0 || startA.starting_player === 1, 'starting_player must be 0 or 1');
+    assert.strictEqual(startA.starting_player, startB.starting_player, 'both players must agree on starting_player');
+    console.log(`[OK] Partida iniciada sincronizada (mesma semente, sai seat ${startA.starting_player})`);
 
     // 7. Relay aim, shot, slap, taunt, chat, and secret skill
     a.ws.send(JSON.stringify({ type: 'aim', dir: [0.8, 0.6] }));
@@ -315,7 +317,7 @@ async function run() {
     assert.strictEqual(rewardA.match_reward.delta, 15, 'free PvP win grants +15 chips');
     assert.deepStrictEqual(rewardA.match_reward.series, [1, 0], 'series must increment to [1, 0]');
     assert.ok(rewardA.profile.tag && /^[A-Z0-9]{4}$/.test(rewardA.profile.tag), 'profile must expose 4-char immutable tag');
-    console.log('[OK] Pagamento PvP, tag imutável e placar da série validados no servidor!');
+    console.log('[OK] Pagamento PvP, tag imutável e série validados!');
 
     // 10b. Verify Ranking endpoint (/leaderboard + WS get_leaderboard)
     const lbHttp = await fetch(`${httpUrl}/leaderboard?limit=10`);
@@ -383,6 +385,12 @@ async function run() {
     const html = await htmlRes.text();
     assert.ok(html.includes(code), '/logs HTML should render the room code');
     console.log(`[OK] Logs da partida (${matchSummary.id}) e endpoints /logs, /logs/desyncs, /logs/:id validados!`);
+
+    // 12. Verify rematch alternates starting_player!
+    a.ws.send(JSON.stringify({ type: 'rematch' }));
+    const rematchA = await waitForMsg(a.queue, (m) => m.type === 'match_started', 'rematchA');
+    assert.strictEqual(rematchA.starting_player, 1 - startA.starting_player, 'rematch must alternate starting_player');
+    console.log(`[OK] Alternância de saída na revanche (${startA.starting_player}->${rematchA.starting_player}) validada!`);
 
     console.log('ALL_ONLINE_TESTS_PASSED');
   } finally {
