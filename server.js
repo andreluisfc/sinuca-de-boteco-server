@@ -839,6 +839,39 @@ function handleMessage(client, msg) {
     return;
   }
 
+  if (t === 'get_player_card') {
+    if (!rateLimitOk(client, 'pcard', 250)) return;
+    const targetId = sanitizeText(msg.id, 32, '');
+    if (!targetId) return;
+    // Allow viewing self even if DB is offline!
+    if (targetId === client.profile.id && !dbStore.enabled) {
+      send(client.ws, {
+        type: 'player_card',
+        card: {
+          id: client.profile.id,
+          name: client.profile.name || 'Jogador',
+          tag: client.profile.tag || dbStore.deriveTag(client.profile.id),
+          avatar: client.profile.avatar || 'osmar',
+          felt: client.profile.felt || 'verde',
+          cue: client.profile.cue || 'classico',
+          wins: client.profile.wins,
+          losses: client.profile.losses,
+          win_rate: dbStore.calcWinRate(client.profile.wins, client.profile.losses),
+          tier: dbStore.computeTier(client.profile.wins),
+          best_streak: client.profile.best_streak,
+          chips: client.profile.chips,
+        },
+      });
+      return;
+    }
+    dbStore.getPublicCard(targetId).then((card) => {
+      send(client.ws, { type: 'player_card', card });
+    }).catch(() => {
+      send(client.ws, { type: 'player_card', card: null });
+    });
+    return;
+  }
+
   if (t === 'queue_join') {
     if (!rateLimitOk(client, 'queue', 400)) return;
     const safeBet = Math.max(0, Math.min(500, Number.isFinite(Number(msg.bet)) ? Math.round(Number(msg.bet)) : 0));

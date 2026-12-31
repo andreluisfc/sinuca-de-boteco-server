@@ -6,6 +6,22 @@ const TAG_CHARS = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 const REQUEST_TIMEOUT_MS = 5000;
 const LEADERBOARD_CACHE_MS = 15000;
 
+function computeTier(wins) {
+  const w = Math.max(0, Math.floor(Number(wins) || 0));
+  if (w >= 20) return { id: 'lenda', pt: 'Lenda do Bar', en: 'Bar Legend', color: '#ff7043' };
+  if (w >= 10) return { id: 'mestre', pt: 'Mestre do Giz', en: 'Chalk Master', color: '#facc15' };
+  if (w >= 5) return { id: 'rei', pt: 'Rei da Ficha', en: 'Chip King', color: '#38bdf8' };
+  if (w >= 2) return { id: 'canto', pt: 'Mesa do Canto', en: 'Corner Regular', color: '#4ade80' };
+  return { id: 'furada', pt: 'Ficha Furada', en: 'Rookie Chip', color: '#94a3b8' };
+}
+
+function calcWinRate(wins, losses) {
+  const w = Math.max(0, Number(wins) || 0);
+  const l = Math.max(0, Number(losses) || 0);
+  const tot = w + l;
+  return tot > 0 ? Math.round((w / tot) * 100) : 0;
+}
+
 function deriveTag(id) {
   const hash = crypto.createHash('sha256').update(String(id || '')).digest();
   let tag = '';
@@ -182,17 +198,23 @@ function createDbStore(urlEnv, keyEnv) {
     if (!res.ok || !Array.isArray(res.data)) {
       return leaderboardCache.rows.slice(0, safeLimit);
     }
-    const rows = res.data.map((r, i) => ({
-      rank: i + 1,
-      id: r.id,
-      name: r.display_name || 'Jogador',
-      tag: r.tag || deriveTag(r.id),
-      avatar: r.avatar || 'osmar',
-      wins: Number(r.wins) || 0,
-      losses: Number(r.losses) || 0,
-      best_streak: Number(r.best_streak) || 0,
-      chips: Number(r.chips) || 0,
-    }));
+    const rows = res.data.map((r, i) => {
+      const wins = Number(r.wins) || 0;
+      const losses = Number(r.losses) || 0;
+      return {
+        rank: i + 1,
+        id: r.id,
+        name: r.display_name || 'Jogador',
+        tag: r.tag || deriveTag(r.id),
+        avatar: r.avatar || 'osmar',
+        wins,
+        losses,
+        win_rate: calcWinRate(wins, losses),
+        tier: computeTier(wins),
+        best_streak: Number(r.best_streak) || 0,
+        chips: Number(r.chips) || 0,
+      };
+    });
     leaderboardCache = { ts: now, rows };
     return rows;
   }
@@ -211,10 +233,37 @@ function createDbStore(urlEnv, keyEnv) {
     };
   }
 
+  async function getPublicCard(id) {
+    if (!enabled || !id) return null;
+    const qs = `profiles?id=eq.${encodeURIComponent(id)}&select=id,display_name,tag,avatar,felt,cue,wins,losses,best_streak,chips&limit=1`;
+    const res = await request(qs);
+    if (!res.ok || !Array.isArray(res.data) || res.data.length === 0) return null;
+    const r = res.data[0];
+    const wins = Number(r.wins) || 0;
+    const losses = Number(r.losses) || 0;
+    return {
+      id: r.id,
+      name: r.display_name || 'Jogador',
+      tag: r.tag || deriveTag(r.id),
+      avatar: r.avatar || 'osmar',
+      felt: r.felt || 'verde',
+      cue: r.cue || 'classico',
+      wins,
+      losses,
+      win_rate: calcWinRate(wins, losses),
+      tier: computeTier(wins),
+      best_streak: Number(r.best_streak) || 0,
+      chips: Number(r.chips) || 0,
+    };
+  }
+
   return {
     enabled,
     deriveTag,
+    computeTier,
+    calcWinRate,
     getProfile,
+    getPublicCard,
     upsertProfile,
     recordMatch,
     getLeaderboard,
@@ -226,4 +275,6 @@ function createDbStore(urlEnv, keyEnv) {
 module.exports = {
   createDbStore,
   deriveTag,
+  computeTier,
+  calcWinRate,
 };

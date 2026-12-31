@@ -326,7 +326,12 @@ async function run() {
     a.ws.send(JSON.stringify({ type: 'get_leaderboard' }));
     const lbWs = await waitForMsg(a.queue, (m) => m.type === 'leaderboard_data', 'leaderboard_data');
     assert.strictEqual(lbWs.self_tag, rewardA.profile.tag, 'leaderboard_data must return matching self_tag');
-    console.log('[OK] Endpoint /leaderboard e WS get_leaderboard validados!');
+    assert.ok(rewardA.profile.tier && rewardA.profile.tier.pt, 'profile must include tier patent');
+    assert.strictEqual(typeof rewardA.profile.win_rate, 'number', 'profile must include win_rate');
+    a.ws.send(JSON.stringify({ type: 'get_player_card', id: rewardA.profile.id }));
+    const pcard = await waitForMsg(a.queue, (m) => m.type === 'player_card', 'player_card');
+    assert.ok(pcard.card && pcard.card.tag === rewardA.profile.tag, 'player_card must return public card');
+    console.log('[OK] Endpoint /leaderboard, patentes, player_card e WS get_leaderboard validados!');
 
     // 10c. Verify Matchmaking ("Fila Rápida") matches 2 real players into an auto-created PvP room!
     const q1 = await connectClient(wsUrl);

@@ -1,7 +1,7 @@
 'use strict';
 
 const crypto = require('crypto');
-const { deriveTag } = require('./db_store');
+const { deriveTag, computeTier, calcWinRate } = require('./db_store');
 
 const START_CHIPS = 100;
 const MAX_CHIPS = 999999;
@@ -324,6 +324,8 @@ function createProfileStore(secretEnv) {
       chips: profile.chips,
       wins: profile.wins,
       losses: profile.losses,
+      win_rate: calcWinRate(profile.wins, profile.losses),
+      tier: computeTier(profile.wins),
       streak: profile.streak,
       best_streak: profile.best_streak,
       unlocked_felts: profile.unlocked_felts,
